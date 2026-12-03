@@ -8,6 +8,8 @@ Feito pela [LS International](https://github.com/larysoares004-afk) a partir do 
 
 *English: a Portuguese-language CRM for small businesses that sell over WhatsApp and Instagram. Node.js + SQLite, MIT licensed.*
 
+![Painel do CRM](docs/painel.png)
+
 ## Por que existe
 
 Pequenos negócios brasileiros atendem quase tudo pelo WhatsApp, mas os CRMs com integração oficial da Meta são caros, pagos em dólar ou feitos em inglês. Este projeto é uma alternativa aberta, que você hospeda e controla.
@@ -16,13 +18,15 @@ Pequenos negócios brasileiros atendem quase tudo pelo WhatsApp, mas os CRMs com
 
 | Área | O que faz |
 |---|---|
-| Atendimentos | Caixa de entrada única para WhatsApp (API oficial da Meta ou conexão por QR Code) e Instagram Direct |
+| Atendimentos | Caixa de entrada única para WhatsApp (API oficial da Meta ou conexão por QR Code) e Instagram Direct, com áudios, fotos, vídeos e documentos no chat |
 | Leads | Funil com origem, situação, follow-up e formulário público para captar leads do site |
 | Agendamentos e vendas | Agenda por unidade, vendas fechadas, faturamento do mês e metas |
 | Equipe | Usuários por cargo e setor, chat interno, ranking e programa de indicações |
 | Sugestão de resposta com IA | O Claude sugere uma resposta para o atendente com base na conversa (opcional) |
 | Automação | Integração com N8N: o CRM avisa cada mensagem nova e a automação pode responder |
 | App | PWA instalável no celular, com notificações push |
+
+![Atendimentos pelo WhatsApp e Instagram](docs/atendimentos.png)
 
 ## Como rodar
 

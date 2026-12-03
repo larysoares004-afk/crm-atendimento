@@ -59,6 +59,12 @@ if (webpush && VAPID_PUBLIC && VAPID_PRIVATE) {
 const DB_PATH    = process.env.DB_PATH || (process.platform === 'win32' ? path.join(__dirname, 'crm.db') : '/data/crm.db');
 const UPLOAD_DIR = process.env.UPLOAD_DIR || (process.platform === 'win32' ? path.join(__dirname, 'uploads') : '/data/uploads');
 if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+// Mídias das conversas (áudio, foto, vídeo, documento). Ficam fora de /uploads e só abrem com login.
+const MIDIA_DIR = process.env.MIDIA_DIR || path.join(path.dirname(DB_PATH), 'midia');
+try { fs.mkdirSync(MIDIA_DIR, { recursive: true }); } catch (_e) {}
+const EXT_POR_MIME = { 'audio/ogg':'ogg','audio/mpeg':'mp3','audio/mp4':'m4a','audio/aac':'aac','audio/amr':'amr','audio/webm':'webm',
+  'image/jpeg':'jpg','image/png':'png','image/webp':'webp','video/mp4':'mp4','video/3gpp':'3gp','application/pdf':'pdf' };
+function extDoMime(mime) { return EXT_POR_MIME[String(mime || '').split(';')[0].trim()] || 'bin'; }
 
 // ── Multer (upload de arquivos) ───────────────────────────────────────────────
 let upload = null;
@@ -948,6 +954,42 @@ app.get('/api/whatsapp/webhook', (req, res) => {
 });
 
 // Receber mensagens da Meta (POST)
+
+// Token da conta do WhatsApp (pelo phone_number_id que recebeu a mensagem, ou a primeira ativa)
+function tokenWhatsapp(phoneId) {
+  let conta = phoneId ? db.prepare('SELECT token FROM wpp_contas WHERE phone_id=? AND ativo=1').get(phoneId) : null;
+  if (!conta || !conta.token) conta = db.prepare('SELECT token FROM wpp_contas WHERE ativo=1 AND token IS NOT NULL ORDER BY criado_em LIMIT 1').get();
+  if (conta && conta.token) return conta.token;
+  const cfg = db.prepare("SELECT valor FROM config WHERE chave='whatsapp_meta'").get();
+  try { return cfg ? JSON.parse(cfg.valor).token : null; } catch (_e) { return null; }
+}
+
+// Baixa a mídia recebida da Meta e guarda no servidor (o link da Meta expira em minutos)
+async function baixarMidiaWhatsapp(wamid, mediaId, phoneId) {
+  try {
+    const token = tokenWhatsapp(phoneId);
+    if (!token || !/^[0-9]+$/.test(String(mediaId))) return;
+    const info = await (await fetchComTimeout(`https://graph.facebook.com/v20.0/${mediaId}`, { headers: { Authorization: 'Bearer ' + token } })).json();
+    if (!info || !info.url) { console.warn('⚠️ Meta não devolveu o link da mídia', mediaId); return; }
+    const r = await fetchComTimeout(info.url, { headers: { Authorization: 'Bearer ' + token } }, 30000);
+    if (!r.ok) { console.warn('⚠️ Falha ao baixar mídia', mediaId, r.status); return; }
+    const buf = Buffer.from(await r.arrayBuffer());
+    const nome = `${mediaId}.${extDoMime(info.mime_type)}`;
+    fs.writeFileSync(path.join(MIDIA_DIR, nome), buf);
+    db.prepare('UPDATE wpp_mensagens SET url=? WHERE wamid=?').run('/api/midia/' + nome, wamid);
+  } catch (e) { console.warn('⚠️ Erro ao baixar mídia:', e.message); }
+}
+
+// Abre uma mídia das conversas (precisa de login)
+app.get('/api/midia/:arquivo', auth, (req, res) => {
+  const arquivo = path.basename(req.params.arquivo);
+  if (!/^[A-Za-z0-9_.-]+$/.test(arquivo)) return res.status(400).json({ error: 'Nome inválido' });
+  const caminho = path.join(MIDIA_DIR, arquivo);
+  if (!fs.existsSync(caminho)) return res.status(404).json({ error: 'Mídia não encontrada' });
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.sendFile(caminho);
+});
+
 app.post('/api/whatsapp/webhook', (req, res) => {
   if (!assinaturaMetaValida(req)) return res.sendStatus(401);
   try {
@@ -966,7 +1008,11 @@ app.post('/api/whatsapp/webhook', (req, res) => {
                     tipo === 'image' ? '[Imagem]' :
                     tipo === 'audio' ? '[Áudio]' :
                     tipo === 'document' ? '[Documento]' :
-                    tipo === 'video' ? '[Vídeo]' : '[Mensagem]';
+                    tipo === 'video' ? '[Vídeo]' :
+                    tipo === 'sticker' ? '[Figurinha]' : '[Mensagem]';
+      const midia   = ['image','audio','video','document','sticker'].includes(tipo) ? (msg[tipo] || {}) : null;
+      const legenda = midia && (midia.caption || midia.filename);
+      const textoFinal = legenda ? (tipo === 'document' ? legenda : `${texto} ${legenda}`) : texto;
 
       // Pega nome do contato se disponível
       const contatos = value.contacts || [];
@@ -982,9 +1028,10 @@ app.post('/api/whatsapp/webhook', (req, res) => {
 
       try {
         db.prepare(`INSERT OR IGNORE INTO wpp_mensagens (wamid, de, nome, texto, tipo, direcao, criado_em)
-                    VALUES (?,?,?,?,?,'recebida',?)`).run(wamid, de, nome, texto, tipo, criadoEm);
+                    VALUES (?,?,?,?,?,'recebida',?)`).run(wamid, de, nome, textoFinal, tipo, criadoEm);
+        if (midia && midia.id) setImmediate(() => baixarMidiaWhatsapp(wamid, midia.id, value.metadata && value.metadata.phone_number_id));
         // Disparar para N8N automaticamente
-        setImmediate(() => dispararParaN8N('whatsapp', de, nome, texto));
+        setImmediate(() => dispararParaN8N('whatsapp', de, nome, textoFinal));
       } catch(e) { console.error('Erro ao salvar msg wpp:', e.message); }
     });
   } catch(e) { console.error('Erro webhook wpp:', e.message); }
@@ -1259,8 +1306,14 @@ app.post('/api/whatsapp/enviar-midia', auth, upload ? upload.single('arquivo') :
 
     const dtBrasil = new Date(Date.now() - (3*60*60*1000));
     const criadoEm = dtBrasil.toISOString().slice(0,19).replace('T',' ');
-    db.prepare(`INSERT INTO wpp_mensagens (wamid,de,nome,texto,tipo,direcao,criado_em) VALUES (?,?,?,?,?,?,?)`)
-      .run(sendData.messages?.[0]?.id || `local_${Date.now()}`, para.replace(/\D/g,''), req.user?.nome||'Atendente', req.file.originalname||'Arquivo', msgType, 'enviada', criadoEm);
+    let urlLocal = null;
+    try {
+      const nomeLocal = `${mediaId}.${extDoMime(mime)}`;
+      fs.copyFileSync(req.file.path, path.join(MIDIA_DIR, nomeLocal));
+      urlLocal = '/api/midia/' + nomeLocal;
+    } catch (_e) {}
+    db.prepare(`INSERT INTO wpp_mensagens (wamid,de,nome,texto,tipo,direcao,criado_em,url) VALUES (?,?,?,?,?,?,?,?)`)
+      .run(sendData.messages?.[0]?.id || `local_${Date.now()}`, para.replace(/\D/g,''), req.user?.nome||'Atendente', req.file.originalname||'Arquivo', msgType, 'enviada', criadoEm, urlLocal);
 
     res.json({ ok: true });
   } catch(e) {
